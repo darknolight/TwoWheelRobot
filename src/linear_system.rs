@@ -55,8 +55,8 @@ impl Default for LinearBalancingSystem {
 
             body_inertia: 0.01,
             wheel_inertia: 0.001,
-            rotor_inertia: 0.0001,
-            gearbox_inertia: 0.0001,
+            rotor_inertia: 0.0,
+            gearbox_inertia: 0.0,
 
             motor_damping: 1.0,
             wheel_damping: 0.1,
@@ -71,7 +71,7 @@ impl Default for LinearBalancingSystem {
 
             g: 9.81,
 
-            gain: RowVector4::<f32>::new(15.0, 40.0, 0.0, 1.0),
+            gain: RowVector4::<f32>::new(0.0, 40.0, 0.0, 0.0),
             setup: false,
         }
     }
@@ -138,7 +138,8 @@ impl LinearBalancingSystem {
             -relative_damping,
             -relative_damping,
             relative_damping,
-        )
+        );
+        Matrix2::identity()
     }
 
     fn calculate_position_matrix(&self) -> Matrix2<f32> {
@@ -149,13 +150,13 @@ impl LinearBalancingSystem {
 
             // Negative because the upright inverted pendulum
             // is destabilized by gravity.
-            -self.body_mass * self.g * self.length / 2.0,
+            -self.body_mass * self.g * self.length,
         )
     }
 
     fn calculate_input_vector(&self) -> Vector2<f32> {
-        let motor_gain =
-            self.k * self.n / self.motor_resistance;
+
+        let motor_gain = 1.0;
 
         Vector2::new(
             motor_gain,
@@ -190,7 +191,7 @@ impl LinearBalancingSystem {
         let inv = E.try_inverse().unwrap();
 
         let mg = -inv * G;
-        let mf = -inv * F;
+        let mf = inv * F;
         let mh = -inv * H;
 
         let state_matrix = Matrix4::new(
