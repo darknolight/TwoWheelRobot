@@ -317,21 +317,20 @@ fn motor_control(
 
     // let voltage = controller.sys.calculate_balance_voltage(time.delta_secs(), theta, 15.0, 40.0).unwrap();
 
-    let target_acceleration = controller.sys.d_phi;
+    // let target_acceleration = controller.sys.voltage * 15.0;
 
-    // let target_velocity = if controller.sys.theta < theta {
-    //     -6.0
-    // } else if controller.sys.theta > theta {
-    //     6.0
-    // } else {
-    //     0.0
-    // };
+    let kp = 15.0;
+    let kd = 5.0;
+    let theta_error = controller.target_theta - controller.sys.theta;
+    let target_velocity =
+        (kp * theta_error - kd * controller.sys.d_theta)
+            .clamp(-25.0, 25.0);
 
-    text.0 = target_acceleration.to_string();
+    text.0 = target_velocity.to_string();
 
     for mut joint in &mut joints {
         joint.motor.enabled = true;
-        joint.motor.target_velocity = target_acceleration;
-        joint.motor.max_torque = target_acceleration * 2.0;
+        joint.motor.target_velocity = target_velocity;
+        joint.motor.max_torque = 2.0;
     }
 }

@@ -157,144 +157,88 @@ impl LinearBalancingSystem {
         )
     }
 
-    /// Calculates [dd_phi, dd_theta] for a specified voltage.
-    pub fn calculate_acceleration(
-        &self,
-        voltage: f32,
-    ) -> Option<Vector2<f32>> {
-        let q = Vector2::new(self.phi, self.theta);
-        let d_q = Vector2::new(self.d_phi, self.d_theta);
+    pub fn step(&self, q: Vector4<f32>, vs: f32, dt: f32) -> Vector2<f32> {
 
-        let e = self.calculate_inertia_matrix();
-        let f = self.calculate_damping_matrix();
-        let g = self.calculate_position_matrix();
-        let h = self.calculate_input_vector();
+        let phi = q.x;
+        let theta = q.y;
+        let d_phi = q.z;
+        let d_theta = q.w;
 
-        // E * dd_q = H*v - F*d_q - G*q
-        let rhs = h * voltage - f * d_q - g * q;
+        let E = self.calculate_inertia_matrix();
+        let F = self.calculate_damping_matrix();
+        let G = self.calculate_position_matrix();
+        let H = self.calculate_input_vector();
 
-        // Solving E*dd_q = rhs is better than explicitly calculating E^-1.
-        e.lu().solve(&rhs)
-    }
+        let inv = E.try_inverse().unwrap();
 
-    pub fn calculate_balance_velocity(&self) -> Vector2<f32> {
-        let q = Vector2::new(self.phi, self.theta);
-        let d_q = Vector2::new(self.d_phi, self.d_theta);
-        let dd_q = Vector2::new(self.dd_phi, self.dd_theta);
+        let mg = -inv * G;
+        let mf = -inv * F;
+        let mh = -inv * H;
 
-        let e = self.calculate_inertia_matrix();
-        let f = self.calculate_damping_matrix();
-        let g = self.calculate_position_matrix();
-        let h = self.calculate_input_vector();
+        let state_matrix = Matrix4::new(
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            mg.m11, mg.m12, mf.m11, mf.m12,
+            mg.m21, mg.m22, mf.m21, mf.m22,
+        );
 
-        // E * dd_q = H*v - F*d_q - G*q
-        let velocity = e * dd_q + f * d_q + g * q;
+        let u_matrix = Vector4::new(0.0, 0.0, mh.x, mh.y);
 
-        // Solving E*dd_q = rhs is better than explicitly calculating E^-1.
-        Vector2::new(-velocity.x, -velocity.y)
-    }
+        let dx = state_matrix * Vector4::new(phi, theta, d_phi, d_theta) + u_matrix * vs;
 
-    /// Finds a voltage that produces the desired theta acceleration.
-    pub fn calculate_balance_voltage(
-        &self,
-        theta_reference: f32,
-        kp: f32,
-        kd: f32,
-        max_voltage: f32,
-    ) -> Option<f32> {
-        let q = Vector2::new(self.phi, self.theta);
-        let d_q = Vector2::new(self.d_phi, self.d_theta);
+        let x = dx * dt;
 
-        let e = self.calculate_inertia_matrix();
-        let f = self.calculate_damping_matrix();
-        let g = self.calculate_position_matrix();
-        let h = self.calculate_input_vector();
 
-        let lu = e.lu();
+        let K = Matrix2x4::new(
+            self.radius, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0
+        );
+        let y = K * x;
 
-        /*
-         * Without voltage:
-         *
-         * dd_q = E^-1(-F*d_q - G*q)
-         */
-        let natural_acceleration =
-            lu.solve(&(-f * d_q - g * q))?;
 
-        /*
-         * Acceleration produced per volt:
-         *
-         * input_gain = E^-1 H
-         */
-        let input_gain = lu.solve(&h)?;
-
-        let theta_voltage_gain = input_gain.y;
-
-        if theta_voltage_gain.abs() < 1.0e-6 {
-            return None;
-        }
-
-        let theta_error = self.theta - theta_reference;
-
-        // Desired second-order stable tilt dynamics:
-        //
-        // dd_theta + kd*d_theta + kp*theta_error = 0
-        let desired_dd_theta =
-            -kp * theta_error
-                -kd * self.d_theta;
-
-        /*
-         * dd_theta =
-         * natural_acceleration.y
-         * + theta_voltage_gain * voltage
-         *
-         * Solve this equation for voltage.
-         */
-        let voltage =
-            (desired_dd_theta - natural_acceleration.y)
-                / theta_voltage_gain;
-
-        Some(voltage.clamp(-max_voltage, max_voltage))
-    }
-
-    /// Updates voltage, acceleration, velocity, and position.
-    pub fn step(
-        &mut self,
-        dt: f32,
-        theta_reference: f32,
-        kp: f32,
-        kd: f32,
-        max_voltage: f32,
-    ) -> Result<(), &'static str> {
-
-        if dt <= 0.0 {
-            return Err("dt must be greater than zero");
-        }
-
-        self.voltage = self
-            .calculate_balance_voltage(
-                theta_reference,
-                kp,
-                kd,
-                max_voltage,
-            )
-            .ok_or("could not calculate controller voltage")?;
-
-        let acceleration = self
-            .calculate_acceleration(self.voltage)
-            .ok_or("inertia matrix is singular")?;
-
-        self.dd_phi = acceleration.x;
-        self.dd_theta = acceleration.y;
-
-        // Semi-implicit Euler integration.
-        self.d_phi += self.dd_phi * dt;
-        self.d_theta += self.dd_theta * dt;
-
-        self.phi += self.d_phi * dt;
-        self.theta += self.d_theta * dt;
-
-        self.x = self.radius * self.phi;
-
-        Ok(())
+        Vector2::new(y.x, y.y)
     }
 }
+
+// pub fn step(&self, q: Vector4<f32>, vs: f32, dt: f32) -> Vector2<f32> {
+//
+//     let phi = q.x;
+//     let theta = q.y;
+//     let d_phi = q.z;
+//     let d_theta = q.w;
+//
+//     let E = self.calculate_inertia_matrix();
+//     let F = self.calculate_damping_matrix();
+//     let G = self.calculate_position_matrix();
+//     let H = self.calculate_input_vector();
+//
+//     let inv = E.try_inverse().unwrap();
+//
+//     let mg = -inv * G;
+//     let mf = -inv * F;
+//     let mh = -inv * H;
+//
+//     let state_matrix = Matrix4::new(
+//         0.0, 0.0, 1.0, 0.0,
+//         0.0, 0.0, 0.0, 1.0,
+//         mg.m11, mg.m12, mf.m11, mf.m12,
+//         mg.m21, mg.m22, mf.m21, mf.m22,
+//     );
+//
+//     let u_matrix = Vector4::new(0.0, 0.0, mh.x, mh.y);
+//
+//     let dx = state_matrix * Vector4::new(phi, theta, d_phi, d_theta) + u_matrix * vs;
+//
+//     let x = dx * dt;
+//
+//
+//     let K = Matrix2x4::new(
+//         self.radius, 0.0, 0.0, 0.0,
+//         0.0, 1.0, 0.0, 0.0
+//     );
+//     let y = K * x;
+//
+//
+//     Vector2::new(y.x, y.y)
+// }
+// }
