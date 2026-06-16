@@ -28,6 +28,9 @@ pub struct LinearBalancingSystem {
     pub motor_resistance: f32, // motor electrical resistance
     pub k: f32, // motor torque constant
     pub g: f32, // Vertical acceleration (gravity)
+
+    pub gain : RowVector4<f32>,
+    pub setup: bool, // K matrix
 }
 
 impl Default for LinearBalancingSystem {
@@ -67,6 +70,9 @@ impl Default for LinearBalancingSystem {
             k: 0.1,
 
             g: 9.81,
+
+            gain: RowVector4::<f32>::new(15.0, 40.0, 0.0, 1.0),
+            setup: false,
         }
     }
 }
@@ -157,7 +163,19 @@ impl LinearBalancingSystem {
         )
     }
 
-    pub fn step(&self, q: Vector4<f32>, vs: f32, dt: f32) -> Vector2<f32> {
+    pub fn run_feedback(&mut self, dt: f32) -> f32 {
+        let q = Vector4::new(self.phi, self.theta, self.d_phi, self.d_theta);
+        let x = self.state(q, self.voltage, dt);
+
+        let r = 0.0;
+        let K = Matrix1x4::new(self.gain.x, self.gain.y, self.gain.z, self.gain.w);
+        let u = r - (K * x)[0];
+
+        self.voltage = u;
+        u
+    }
+
+    pub fn state(&mut self, q: Vector4<f32>, vs: f32, dt: f32) -> Vector4<f32> {
 
         let phi = q.x;
         let theta = q.y;
@@ -186,17 +204,25 @@ impl LinearBalancingSystem {
 
         let dx = state_matrix * Vector4::new(phi, theta, d_phi, d_theta) + u_matrix * vs;
 
-        let x = dx * dt;
+        let x = q + dx * dt;
 
 
-        let K = Matrix2x4::new(
+        // if !self.setup {
+        //     self.gain
+        //
+        //     self.setup = true;
+        // }
+
+
+
+        let C = Matrix2x4::new(
             self.radius, 0.0, 0.0, 0.0,
             0.0, 1.0, 0.0, 0.0
         );
-        let y = K * x;
+        let y = C * x;
 
 
-        Vector2::new(y.x, y.y)
+        x
     }
 }
 

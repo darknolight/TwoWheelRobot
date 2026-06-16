@@ -1,6 +1,8 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_8};
 use bevy::prelude::*;
 use avian3d::{math::*, prelude::*};
+use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
+
 pub struct SimulationPlugin;
 
 use crate::linear_system::LinearBalancingSystem;
@@ -18,10 +20,11 @@ struct RobotController {
 impl Plugin for SimulationPlugin {
     fn build(&self, app: &mut App) {
         app
-            .add_plugins(PhysicsPlugins::default())
+            .add_plugins((PhysicsPlugins::default(), EguiPlugin::default()))
             .add_systems(Startup, (create_robot, create_scene))
             .add_systems(FixedUpdate, (sensor_read, motor_control))
             .add_systems(Update, (user_control))
+            .add_systems(EguiPrimaryContextPass, controller_ui)
             // .add_systems(FixedUpdate, apply_physics)
             .insert_resource(Time::<Fixed>::from_hz(120.0));
     }
@@ -267,6 +270,7 @@ fn sensor_read(
         With<Wheel>,
     >,
     mut text: Single<&mut Text, With<TargetVelocityText>>,
+    time: Res<Time<Fixed>>,
 ) {
     let (body_transform, body_angular_velocity) = *body;
 
@@ -302,8 +306,37 @@ fn sensor_read(
     let d_phi = d_phi_sum / wheel_count;
 
     controller.sys.theta = theta;
+    controller.sys.phi += d_phi * time.delta_secs();
     controller.sys.d_theta = d_theta;
     controller.sys.d_phi = d_phi;
+}
+
+fn controller_ui(
+    mut contexts: EguiContexts,
+    mut controller: ResMut<RobotController>,
+) -> Result {
+    egui::Window::new("Controller Gains").show(contexts.ctx_mut()?, |ui| {
+        ui.label("State feedback gains");
+
+        ui.add(egui::Slider::new(&mut controller.sys.gain.x, -100.0..=100.0).text("k_phi"));
+        ui.add(egui::Slider::new(&mut controller.sys.gain.y, -200.0..=200.0).text("k_theta"));
+        ui.add(egui::Slider::new(&mut controller.sys.gain.z, -50.0..=50.0).text("k_d_phi"));
+        ui.add(egui::Slider::new(&mut controller.sys.gain.w, -50.0..=50.0).text("k_d_theta"));
+
+        ui.separator();
+
+        // ui.add(egui::Slider::new(&mut gains.target_velocity, -10.0..=10.0).text("target velocity"));
+        // ui.add(egui::Slider::new(&mut gains.voltage_limit, 0.0..=24.0).text("voltage limit"));
+
+        if ui.button("Reset").clicked() {
+            controller.sys.gain.x = 0.0;
+            controller.sys.gain.y = 0.0;
+            controller.sys.gain.z = 0.0;
+            controller.sys.gain.w = 0.0;
+        }
+    });
+
+    Ok(())
 }
 
 fn motor_control(
@@ -312,25 +345,20 @@ fn motor_control(
     mut text: Single<&mut Text, With<TargetVelocityText>>,
     time: Res<Time<Fixed>>,
 ) {
-    let theta = controller.target_theta;
-    controller.sys.step(time.delta_secs(), theta, 40.0, 15.0, 100.0);
+    let feedback = controller.sys.run_feedback(time.delta_secs());
 
-    // let voltage = controller.sys.calculate_balance_voltage(time.delta_secs(), theta, 15.0, 40.0).unwrap();
+    // voltage -> approximate available motor torque
+    let tau_max = (controller.sys.k * controller.sys.n / controller.sys.motor_resistance * feedback.abs())
+        .clamp(0.0, 2.0);
 
-    // let target_acceleration = controller.sys.voltage * 15.0;
-
-    let kp = 15.0;
-    let kd = 5.0;
-    let theta_error = controller.target_theta - controller.sys.theta;
-    let target_velocity =
-        (kp * theta_error - kd * controller.sys.d_theta)
-            .clamp(-25.0, 25.0);
+    // sign of voltage decides direction
+    let target_velocity = feedback.signum() * 2.0;
 
     text.0 = target_velocity.to_string();
 
     for mut joint in &mut joints {
         joint.motor.enabled = true;
         joint.motor.target_velocity = target_velocity;
-        joint.motor.max_torque = 2.0;
+        joint.motor.max_torque = feedback;
     }
 }
