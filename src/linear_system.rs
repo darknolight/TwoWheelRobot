@@ -1,6 +1,6 @@
 use nalgebra::*;
 
-
+#[derive(Debug)]
 pub struct LinearBalancingSystem {
     pub phi: f32, // wheel rotation angle
     pub theta: f32, // body tilt angle
@@ -28,6 +28,7 @@ pub struct LinearBalancingSystem {
     pub motor_resistance: f32, // motor electrical resistance
     pub k: f32, // motor torque constant
     pub g: f32, // Vertical acceleration (gravity)
+    pub motor_gain: f32,
 
     pub gain : RowVector4<f32>,
     pub setup: bool, // K matrix
@@ -68,10 +69,11 @@ impl Default for LinearBalancingSystem {
 
             motor_resistance: 1.0,
             k: 0.1,
+            motor_gain: 6.0,
 
             g: 9.81,
 
-            gain: RowVector4::<f32>::new(0.0, 40.0, 0.0, 0.0),
+            gain: RowVector4::<f32>::new(-5.0, -25.9511, -5.9686, -9.273),
             setup: false,
         }
     }
@@ -138,8 +140,7 @@ impl LinearBalancingSystem {
             -relative_damping,
             -relative_damping,
             relative_damping,
-        );
-        Matrix2::identity()
+        )
     }
 
     fn calculate_position_matrix(&self) -> Matrix2<f32> {
@@ -156,116 +157,56 @@ impl LinearBalancingSystem {
 
     fn calculate_input_vector(&self) -> Vector2<f32> {
 
-        let motor_gain = 1.0;
-
         Vector2::new(
-            motor_gain,
-            -motor_gain,
+            self.motor_gain,
+            -self.motor_gain,
         )
     }
 
-    pub fn run_feedback(&mut self, dt: f32) -> f32 {
+    pub fn run_feedback(&mut self, dt: f32, target_theta: f32) -> f32 {
         let q = Vector4::new(self.phi, self.theta, self.d_phi, self.d_theta);
-        let x = self.state(q, self.voltage, dt);
 
-        let r = 0.0;
-        let K = Matrix1x4::new(self.gain.x, self.gain.y, self.gain.z, self.gain.w);
-        let u = r - (K * x)[0];
+        // Full-state feedback u = r - K q, with K = [k_phi, k_theta, k_dphi, k_dtheta].
+        let r = target_theta;
+        let u = r - (self.gain * q)[0]; // gain is RowVector4 == Matrix1x4
 
+        // Integrate one step under this input.
+        let x = self.state(q, u, dt);
+
+        // Persist the new state — this was missing before, so the plant never evolved.
+        // self.phi     = x.x;
+        // self.theta   = x.y;
+        // self.d_phi   = x.z;
+        // self.d_theta = x.w;
         self.voltage = u;
+
         u
     }
 
-    pub fn state(&mut self, q: Vector4<f32>, vs: f32, dt: f32) -> Vector4<f32> {
-
-        let phi = q.x;
-        let theta = q.y;
-        let d_phi = q.z;
-        let d_theta = q.w;
-
+    pub fn state(&self, q: Vector4<f32>, vs: f32, dt: f32) -> Vector4<f32> {
         let E = self.calculate_inertia_matrix();
         let F = self.calculate_damping_matrix();
         let G = self.calculate_position_matrix();
         let H = self.calculate_input_vector();
 
-        let inv = E.try_inverse().unwrap();
+        let inv = E.try_inverse().expect("Failed to invert Matrix");
 
+        // Combine Inverse of Intertia Matrix with State Functions
         let mg = -inv * G;
-        let mf = inv * F;
+        let mf = -inv * F;
         let mh = -inv * H;
 
         let state_matrix = Matrix4::new(
-            0.0, 0.0, 1.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
+            0.0,    0.0,    1.0,    0.0,
+            0.0,    0.0,    0.0,    1.0,
             mg.m11, mg.m12, mf.m11, mf.m12,
             mg.m21, mg.m22, mf.m21, mf.m22,
         );
 
         let u_matrix = Vector4::new(0.0, 0.0, mh.x, mh.y);
 
-        let dx = state_matrix * Vector4::new(phi, theta, d_phi, d_theta) + u_matrix * vs;
+        let dx = state_matrix * q + u_matrix * vs;
 
-        let x = q + dx * dt;
-
-
-        // if !self.setup {
-        //     self.gain
-        //
-        //     self.setup = true;
-        // }
-
-
-
-        let C = Matrix2x4::new(
-            self.radius, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0
-        );
-        let y = C * x;
-
-
-        x
+        q + dx * dt // Integration Step
     }
 }
-
-// pub fn step(&self, q: Vector4<f32>, vs: f32, dt: f32) -> Vector2<f32> {
-//
-//     let phi = q.x;
-//     let theta = q.y;
-//     let d_phi = q.z;
-//     let d_theta = q.w;
-//
-//     let E = self.calculate_inertia_matrix();
-//     let F = self.calculate_damping_matrix();
-//     let G = self.calculate_position_matrix();
-//     let H = self.calculate_input_vector();
-//
-//     let inv = E.try_inverse().unwrap();
-//
-//     let mg = -inv * G;
-//     let mf = -inv * F;
-//     let mh = -inv * H;
-//
-//     let state_matrix = Matrix4::new(
-//         0.0, 0.0, 1.0, 0.0,
-//         0.0, 0.0, 0.0, 1.0,
-//         mg.m11, mg.m12, mf.m11, mf.m12,
-//         mg.m21, mg.m22, mf.m21, mf.m22,
-//     );
-//
-//     let u_matrix = Vector4::new(0.0, 0.0, mh.x, mh.y);
-//
-//     let dx = state_matrix * Vector4::new(phi, theta, d_phi, d_theta) + u_matrix * vs;
-//
-//     let x = dx * dt;
-//
-//
-//     let K = Matrix2x4::new(
-//         self.radius, 0.0, 0.0, 0.0,
-//         0.0, 1.0, 0.0, 0.0
-//     );
-//     let y = K * x;
-//
-//
-//     Vector2::new(y.x, y.y)
-// }
-// }

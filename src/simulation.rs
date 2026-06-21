@@ -1,7 +1,9 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_8};
 use bevy::prelude::*;
 use avian3d::{math::*, prelude::*};
+use bevy::image::ImageLoaderSettings;
 use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
+use nalgebra::RowVector4;
 
 pub struct SimulationPlugin;
 
@@ -15,6 +17,7 @@ struct RobotController {
     // State
     target_theta: f32,
     sys: LinearBalancingSystem,
+    reset_requested: bool,
 }
 
 #[derive(Resource)]
@@ -27,7 +30,7 @@ impl Plugin for SimulationPlugin {
         app
             .add_plugins((PhysicsPlugins::default(), EguiPlugin::default()))
             .add_systems(Startup, (create_robot, create_scene))
-            .add_systems(FixedUpdate, (sensor_read, motor_control.after(sensor_read)))
+            .add_systems(FixedUpdate, (reset_robot, sensor_read.after(reset_robot), motor_control.after(sensor_read)))
             .add_systems(Update, (user_control))
             .add_systems(EguiPrimaryContextPass, controller_ui)
             // .add_systems(FixedUpdate, apply_physics)
@@ -52,6 +55,7 @@ fn create_scene(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut asset_server: ResMut<AssetServer>,
 ) {
     const GROUND_Y: f32 = -5.0;
 
@@ -63,8 +67,18 @@ fn create_scene(
         40.0,
     ));
 
+
+    // let ground_texture = asset_server.load("textures/rock_terrain.png");
+    // let normal_texture: Handle<Image> =
+    //     asset_server.load_with_settings(
+    //         "normals/rock_terrain.png",
+    //         |settings: &mut ImageLoaderSettings| {
+    //             settings.is_srgb = false;
+    //         },
+    //     );
+
     let ground_material = materials.add(
-        StandardMaterial::from_color(Color::srgb(0.86,0.86,0.66)),
+        StandardMaterial::from_color(Color::srgb(0.9, 0.9, 0.9))
     );
 
     // The top surface is exactly at y = 0.
@@ -102,7 +116,15 @@ fn create_robot(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    let controller = spawn_robot(&mut commands, &mut meshes, &mut materials);
+    commands.insert_resource(controller);
+}
 
+fn spawn_robot(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) -> RobotController {
     let body_dimensions = Vec3::new(0.5, 1.5, 0.4);
 
     let wheel_radius = 0.16 * 3.0;
@@ -123,16 +145,11 @@ fn create_robot(
         materials.add(StandardMaterial::from_color(Color::WHITE));
 
     let wheel_material =
-        materials.add(StandardMaterial::from_color(Color::srgb(0.1, 0.1, 0.1)));
+        materials.add(StandardMaterial::from_color(Color::srgb(0.0, 0.0, 0.0)));
 
-    // Wheel centers are outside the body along X.
     let wheel_x = body_dimensions.x / 2.0 + wheel_width / 2.0;
-
-    // Put the wheels on the ground.
     let wheel_y = wheel_radius;
 
-    // Put the body center above the wheel axle.
-    // This makes the bottom of the body line up with the wheel centers.
     let body_center = Vec3::new(
         0.0,
         wheel_y + body_dimensions.y / 2.0,
@@ -142,7 +159,6 @@ fn create_robot(
     let left_wheel_center = Vec3::new(-wheel_x, wheel_y, 0.0);
     let right_wheel_center = Vec3::new(wheel_x, wheel_y, 0.0);
 
-    // Cylinder local Y axis becomes world X, so the wheel axle points left/right.
     let wheel_rotation = Quat::from_rotation_z(-FRAC_PI_2);
 
     let cog_distance = body_dimensions.y * 0.5;
@@ -209,8 +225,7 @@ fn create_robot(
                     damping: motor_damping,
                 },
                 ..default()
-            })
-                   ,
+            }),
         JointCollisionDisabled,
         VelocityMotorJoint,
     ));
@@ -228,8 +243,7 @@ fn create_robot(
                     damping: motor_damping,
                 },
                 ..default()
-            })
-            ,
+            }),
         JointCollisionDisabled,
         VelocityMotorJoint,
     ));
@@ -240,34 +254,51 @@ fn create_robot(
     let wheel_volume_ratio = wheel_volume / body_volume;
 
     let body_mass = 1.0;
-
     let wheel_mass = wheel_volume_ratio * body_mass;
-
     let wheel_inertia = 0.5 * wheel_mass * wheel_radius * wheel_radius;
+    let body_inertia = 0.5 * body_mass * cog_distance * cog_distance;
 
-    commands.insert_resource(RobotController {
-        sys: LinearBalancingSystem{
-            length: cog_distance,
-            radius: wheel_radius,
-            body_mass: body_mass,
-            wheel_mass: wheel_mass,
-            wheel_inertia: wheel_inertia,
-            motor_damping: 1.0,
-            ..Default::default()
-        },
+    let mut sys = LinearBalancingSystem {
+        length: cog_distance,
+        radius: wheel_radius,
+        body_mass,
+        wheel_mass,
+        wheel_inertia,
+        body_inertia,
+        motor_damping,
+        ..Default::default()
+    };
+
+    println!("{:#?}", sys);
+
+    // sys.gain.x = 0.0;
+    // sys.gain.y = 0.0;
+    // sys.gain.z = 0.0;
+    // sys.gain.w = 0.0;
+
+    sys.gain = RowVector4::<f32>::new(0.0, 4.0, 0.0, 0.0);
+
+    RobotController {
+        sys,
         target_theta: 0.0,
-    });
+        reset_requested: false,
+    }
 }
 
 fn user_control(
     keyboard: Res<ButtonInput<KeyCode>>,
-    mut system: ResMut<RobotController>
+    mut system: ResMut<RobotController>,
+    mut robot: Single<&mut Transform, With<Robot>>,
 ) {
+    if keyboard.pressed(KeyCode::Space) {
+        system.sys.theta = FRAC_PI_8;
+        robot.rotate_x(FRAC_PI_8);
+    }
     if keyboard.pressed(KeyCode::KeyW) {
-        system.target_theta = 0.17;
+        system.target_theta = FRAC_PI_4;
     }
     else if keyboard.pressed(KeyCode::KeyS) {
-        system.target_theta = -0.17;
+        system.target_theta = -FRAC_PI_4;
     } else {
         system.target_theta =
             if system.sys.theta > 0.0 {
@@ -337,35 +368,9 @@ fn sensor_read(
 fn controller_ui(
     mut contexts: EguiContexts,
     mut controller: ResMut<RobotController>,
-
-    mut body: Single<
-        (
-            &mut Transform,
-            &mut Position,
-            &mut Rotation,
-            &mut LinearVelocity,
-            &mut AngularVelocity,
-        ),
-        With<Robot>,
-    >,
-
-    mut wheels: Query<
-        (
-            &Wheel,
-            &mut Transform,
-            &mut Position,
-            &mut Rotation,
-            &mut LinearVelocity,
-            &mut AngularVelocity,
-        ),
-    >,
-
-    mut joints: Query<&mut RevoluteJoint, With<VelocityMotorJoint>>,
 ) -> Result {
-    let mut reset_clicked = false;
-
-    egui::Window::new("Controller Gains").show(contexts.ctx_mut()?, |ui| {
-        ui.label("State feedback gains");
+    egui::Window::new("SETTINGS").show(contexts.ctx_mut()?, |ui| {
+        ui.label("Feedback Gains");
 
         ui.add(egui::Slider::new(&mut controller.sys.gain.x, -100.0..=100.0).text("k_phi"));
         ui.add(egui::Slider::new(&mut controller.sys.gain.y, -200.0..=200.0).text("k_theta"));
@@ -375,94 +380,39 @@ fn controller_ui(
         ui.separator();
 
         if ui.button("Reset").clicked() {
-            reset_clicked = true;
+            controller.reset_requested = true;
         }
     });
 
-    if reset_clicked {
-        // Reset gains.
-        controller.sys.gain.x = 0.0;
-        controller.sys.gain.y = 0.0;
-        controller.sys.gain.z = 0.0;
-        controller.sys.gain.w = 0.0;
+    Ok(())
+}
 
-        // Reset controller state.
-        controller.target_theta = 0.0;
-        controller.sys.phi = 0.0;
-        controller.sys.theta = 0.0;
-        controller.sys.d_phi = 0.0;
-        controller.sys.d_theta = 0.0;
+fn reset_robot(
+    mut commands: Commands,
+    mut controller: ResMut<RobotController>,
 
-        // Same dimensions used in create_robot().
-        let body_dimensions = Vec3::new(0.5, 1.5, 0.4);
-        let wheel_radius = 0.16 * 3.0;
-        let wheel_width = 0.2;
+    robot_entities: Query<
+        Entity,
+        Or<(
+            With<Robot>,
+            With<Wheel>,
+            With<VelocityMotorJoint>,
+        )>,
+    >,
 
-        let wheel_x = body_dimensions.x / 2.0 + wheel_width / 2.0;
-        let wheel_y = wheel_radius;
-
-        let body_center = Vec3::new(
-            0.0,
-            wheel_y + body_dimensions.y / 2.0,
-            0.0,
-        );
-
-        let wheel_rotation = Quat::from_rotation_z(-FRAC_PI_2);
-
-        // Reset body.
-        {
-            let (
-                mut transform,
-                mut position,
-                mut rotation,
-                mut linear_velocity,
-                mut angular_velocity,
-            ) = body.into_inner();
-
-            transform.translation = body_center;
-            transform.rotation = Quat::IDENTITY;
-
-            position.0 = body_center;
-            rotation.0 = Quat::IDENTITY;
-
-            linear_velocity.0 = Vec3::ZERO;
-            angular_velocity.0 = Vec3::ZERO;
-        }
-
-        // Reset wheels.
-        for (
-            wheel,
-            mut transform,
-            mut position,
-            mut rotation,
-            mut linear_velocity,
-            mut angular_velocity,
-        ) in &mut wheels {
-            let wheel_center = Vec3::new(
-                -wheel.side_sign * wheel_x,
-                wheel_y,
-                0.0,
-            );
-
-            transform.translation = wheel_center;
-            transform.rotation = wheel_rotation;
-
-            position.0 = wheel_center;
-            rotation.0 = wheel_rotation;
-
-            linear_velocity.0 = Vec3::ZERO;
-            angular_velocity.0 = Vec3::ZERO;
-        }
-
-        // Stop motors.
-        for mut joint in &mut joints {
-            joint.motor.enabled = false;
-            joint.motor.target_velocity = 0.0;
-            joint.motor.max_torque = 0.0;
-        }
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    if !controller.reset_requested {
+        return;
     }
 
-    Ok(())
+    for entity in &robot_entities {
+        commands.entity(entity).despawn();
+    }
+
+    let new_controller = spawn_robot(&mut commands, &mut meshes, &mut materials);
+    *controller = new_controller;
 }
 
 fn motor_control(
@@ -471,12 +421,15 @@ fn motor_control(
     mut text: Single<&mut Text, With<TargetVelocityText>>,
     time: Res<Time<Fixed>>,
 ) {
-    let feedback = -controller.sys.run_feedback(time.delta_secs());
+    let target_theta = controller.target_theta;
+    let feedback = -controller.sys.run_feedback(time.delta_secs(), target_theta);
+
+    text.0 = controller.sys.d_phi.to_string();
 
     let target_velocity = feedback.signum() * 2.0;
     for mut joint in &mut joints {
         joint.motor.enabled = true;
         joint.motor.target_velocity = feedback;
-        joint.motor.max_torque = 2.0;
+        joint.motor.max_torque = controller.sys.motor_gain;
     }
 }
